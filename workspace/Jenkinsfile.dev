@@ -1,0 +1,455 @@
+pipeline {
+    agent any
+
+    environment {
+        RELEASE_FILE = "lock_file.txt"
+        NEW_VERSION_FILE = "notepad_new_version.txt"
+        PREVIOUS_VERSION_FILE = "notepad_previous_version.txt"
+        API_URL = "https://api.github.com/repos/notepad-plus-plus/notepad-plus-plus/releases/latest"
+        DOWNLOAD_DIR = "downloads"
+        NOTIFICATION_EMAIL = "serchmata"
+        RETRY_COUNT = "3"
+        RETRY_DELAY = "60" 
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    stages {
+        stage('Initialize') {
+            steps {
+                script {
+                    echo " Verify Notepad++ new version ${new Date()}"
+                }
+            }
+        }
+
+
+
+        stage('If lock file exists, compare versions') {
+            when {
+                expression { fileExists(env.RELEASE_FILE) }
+            }
+            steps {
+                    script {
+                        try {
+                            echo "lock file exists"
+                            def previusVersion = readFile(env.RELEASE_FILE).readLines()
+                            def savedVersion = previusVersion.size() > 0 ? previusVersion[0].trim() : ""
+                            def savedDateStr = previusVersion.size() > 1 ? previusVersion[1].trim() : ""
+
+                            if (savedDateStr) {
+                                def sdf = new java.text.SimpleDateFormat("yyyy-MM-dd")
+                                def savedDate = sdf.parse(savedDateStr)
+                                def now = new Date()
+                                def diffDays = ((now.time - savedDate.time) / (1000 * 60 * 60 * 24)).intValue()
+                                if (diffDays < 15) {
+                                    echo "Must wait  ${15 - diffDays} to look for a new version."
+                                    currentBuild.result = 'SUCCESS'
+                                    error("Must wait 15 days between searches for a new version.")
+                                }
+                            }
+
+
+                            echo "getting Notepad++ latest version info from GitHub"
+                        
+        
+                            def response = retry(env.RETRY_COUNT) {
+                                timeout(time: env.RETRY_DELAY, unit: 'SECONDS') {
+                                    sh(
+                                    script: """
+                                            curl --max-time 10 -s \
+                                                -H 'User-Agent: JenkinsPipeline' \
+                                                -o response.json \
+                                                -w '%{http_code}' ${API_URL}
+                                        """,
+                                        returnStdout: true
+                                    ).trim()
+                                }
+                            }
+                            
+
+                            def httpCode = response.tokenize()[-1] 
+                            if (httpCode != '200') {
+                                error("{ 'statuscode':${httpCode}, 'message': 'GitHub API Error' }")
+                            }
+
+                            def responseContent = readFile('response.json').trim()
+                            if (!responseContent) {
+                                error("{ 'statuscode':500, 'message':'response.json está vacío' }")
+                            }
+
+                            def newVersion
+                            try {
+                                newVersion = new groovy.json.JsonSlurper().parseText(responseContent)
+                            } catch (Exception parseErr) {
+                                echo responseContent.take(500)  
+                                error("{ 'statuscode':500, 'message':'Error parseando JSON: ${parseErr.getMessage()}' }")
+                            }
+
+                            def latestVersion = newVersion.tag_name
+                            def releaseDate = newVersion.published_at
+                            def releaseUrl = newVersion.html_url
+
+                            echo "Release info"
+                            echo "   Version: ${latestVersion}"
+                            echo "   Release Date: ${releaseDate}"
+                            echo "   URL: ${releaseUrl}"
+
+                            
+                            writeFile file: env.NEW_VERSION_FILE, text: "${latestVersion}\n${releaseDate}\n${releaseUrl}\n"
+                            echo "Saved new version info"
+                        
+                            env.NEW_RELEASE_WITH_LOCK = 'false'
+                            if (latestVersion) {
+                                env.NEW_VERSION = latestVersion
+                                env.RELEASE_URL = releaseUrl
+                                env.NEW_RELEASE_WITH_LOCK = 'true'
+                            }
+                        } catch (Exception e) {
+                        error("{ 'statuscode': 500, 'message': ${e.getMessage()} }")
+                        }
+                    }
+                }
+            }
+
+        stage('Compare with lock file') {
+            when {
+                expression { environment name: 'NEW_RELEASE_WITH_LOCK', value: 'true' }
+            }
+            steps {
+                script {
+                        echo "Checking if version changed"
+                            def versionChanged = false
+                            try {
+                            
+                                def diffResult = sh(
+                                    script: """
+                                        head -n 1 ${env.NEW_VERSION_FILE} > /tmp/release_line.txt
+                                        head -n 1 ${env.RELEASE_FILE} > /tmp/prev_line.txt
+                                        diff -q /tmp/release_line.txt /tmp/prev_line.txt || true
+                                    """,
+                                    returnStdout: true
+                                ).trim()
+                                if (diffResult) {
+                                    versionChanged = true
+                                }
+                            } catch (Exception diffErr) {
+                                echo "Diff error: ${diffErr.getMessage()}"
+                            }
+                            echo "Version changed: ${versionChanged}"
+                             env.NEW_VERSION_DETECTED = 'false'
+                            if (versionChanged) {
+                                env.NEW_VERSION_DETECTED = 'true'
+
+                            }
+                }
+            }
+        }
+
+        stage('If lock file not exist') {
+                when {
+                    expression { !fileExists(env.RELEASE_FILE) }
+                }
+            steps {
+                 script {
+                        try {
+                            echo "getting Notepad++ latest version info from GitHub"
+                        
+                            // Descargar info de GitHub con mejor manejo de errores
+                            // Retry curl up to 3 times with 10s timeout per try
+                            def response = retry(env.RETRY_COUNT) {
+                                timeout(time: env.RETRY_DELAY, unit: 'SECONDS') {
+                                    sh(
+                                    script: """
+                                            curl --max-time 10 -s \
+                                                -H 'User-Agent: JenkinsPipeline' \
+                                                -o response.json \
+                                                -w '%{http_code}' ${API_URL}
+                                        """,
+                                        returnStdout: true
+                                    ).trim()
+                                }
+                            }
+                            
+
+                            def httpCode = response.tokenize()[-1] 
+                            if (httpCode != '200') {
+                                error("{ 'statuscode':${httpCode}, 'message': 'GitHub API Error' }")
+                            }
+
+                            
+                            def responseContent = readFile('response.json').trim()
+                            if (!responseContent) {
+                                error("{ 'statuscode':500, 'message':'response.json está vacío' }")
+                            }
+
+                            
+                            def newVersion
+                            try {
+                                newVersion = new groovy.json.JsonSlurper().parseText(responseContent)
+                            } catch (Exception parseErr) {
+                                echo responseContent.take(500)  
+                                error("{ 'statuscode':500, 'message':'Error parseando JSON: ${parseErr.getMessage()}' }")
+                            }
+                            
+                            def latestVersion = newVersion.tag_name
+                            def releaseDate = newVersion.published_at
+                            def releaseUrl = newVersion.html_url
+
+                            echo "Release info"
+                            echo "   Version: ${latestVersion}"
+                            echo "   Release Date: ${releaseDate}"
+                            echo "   URL: ${releaseUrl}"
+
+                            
+                            writeFile file: env.RELEASE_FILE, text: "${latestVersion}\n${releaseDate}\n${releaseUrl}\n"
+                            echo "lock file created"
+                            env.NEW_RELEASE_FILE = 'false'
+                            if (!fileExists(env.RELEASE_FILE)) {
+                                env.NEW_VERSION = latestVersion
+                                env.RELEASE_URL = releaseUrl
+                                env.NEW_RELEASE_FILE = 'true'
+                            }
+
+                        
+
+                            // // Obtener la versión anterior a la actual desde GitHub
+                            // def prevReleaseApiUrl = "https://api.github.com/repos/notepad-plus-plus/notepad-plus-plus/releases"
+                            // def releasesResponse = retry(env.RETRY_COUNT) {
+                            //     timeout(time: env.RETRY_DELAY, unit: 'SECONDS') {
+                            //         sh(
+                            //             script: """
+                            //                 curl --max-time 10 -s \
+                            //                     -H 'User-Agent: JenkinsPipeline' \
+                            //                     ${prevReleaseApiUrl}
+                            //             """,
+                            //             returnStdout: true
+                            //         ).trim()
+                            //     }
+                            // }
+                            // echo "Raw releasesResponse: ${releasesResponse}"
+                            // def releasesRaw = new groovy.json.JsonSlurper().parseText(releasesResponse)
+                            // echo "Type of releasesRaw: ${releasesRaw.getClass()}"
+                            // echo "Content of releasesRaw: ${releasesRaw}"
+                            // def releases = (releasesRaw instanceof List) ? releasesRaw : [releasesRaw]
+
+                            // if (!(releases instanceof List) || releases.isEmpty()) {
+                            //     error("{ 'statuscode':500, 'message':'GitHub API no devolvió releases válidos' }")
+                            // }
+                            // def previousVersion = releases.size() > 1 ? releases[1].tag_name : "N/A"
+                            // def previousReleaseDate = releases.size() > 1 ? releases[1].published_at : "N/A"
+                            // def previousReleaseUrl = releases.size() > 1 ? releases[1].html_url : "N/A"
+
+                            // echo "Previous Release info"
+                            // echo "   Version: ${previousVersion}"
+                            // echo "   Release Date: ${previousReleaseDate}"
+                            // echo "   URL: ${previousReleaseUrl}"
+
+                            // writeFile file: env.PREVIOUS_VERSION_FILE, text: "${previousVersion}\n${previousReleaseDate}\n${previousReleaseUrl}\n"
+
+                            // echo "Checking if version changed"
+                            // def versionChanged = false
+                            // try {   
+                            // def diffResult = sh(
+                            //         script: "head -n 1 ${env.RELEASE_FILE} | diff -q - <(head -n 1 ${env.PREVIOUS_VERSION_FILE}) || true",
+                            //         returnStdout: true
+                            //     ).trim()
+                            //     if (diffResult) {
+                            //         versionChanged = true
+                            //     }
+                            // } catch (Exception diffErr) {
+                            //     echo "Diff error: ${diffErr.getMessage()}"
+                            // }
+                            // echo "Version changed: ${versionChanged}"
+
+
+                            // if (versionChanged) {
+                            //     echo "¡New version available"
+                                
+
+                            //     env.NEW_VERSION = latestVersion
+                            //     env.RELEASE_URL = releaseUrl
+                            //     env.SEND_ALERT_UPDATE = 'true'
+            
+
+                        } catch (Exception e) {
+                            echo "Exception: ${e.getMessage()}"
+                            // error("{ 'statuscode': 500, 'message': ${e.getMessage()} }")
+                        }
+                    }
+                }
+
+        }
+        stage('Getting Previous version'){
+            when {
+                expression {  environment name: 'NEW_RELEASE_FILE', value: 'true'}
+            }
+            steps {
+                script {
+                           
+
+                            def prevReleaseApiUrl = "https://api.github.com/repos/notepad-plus-plus/notepad-plus-plus/releases"
+                            try {
+                                def responseTest = sh(
+                                    script: """
+                                        curl -s -H 'User-Agent: JenkinsPipeline' \
+                                            -H 'Accept: application/vnd.github.v3+json' \
+                                            '${prevReleaseApiUrl}?per_page=10&page=1'
+                                    """,
+                                    returnStdout: true
+                                ).trim()
+                                
+                                def releasesRaw = new groovy.json.JsonSlurper().parseText(responseTest)
+                                def releases = (releasesRaw instanceof List) ? releasesRaw : [releasesRaw]
+                                
+                                // GitHub ya devuelve los releases ordenados por fecha de creación (más recientes primero)
+                                // Solo necesitamos filtrar y tomar el segundo elemento
+                                def validReleases = releases.findAll { 
+                                    it.draft == false && it.published_at != null && !it.prerelease 
+                                }
+                                
+                                if (validReleases.size() >= 2) {
+                                    // GitHub ya los ordena, así que podemos usar directamente el índice 1
+                                    def penultimate = validReleases[1]
+                                    echo "Versión más reciente: ${validReleases[0].tag_name}"
+                                    echo "Penúltima versión: ${penultimate.tag_name}"
+                                    echo "Fecha penúltima: ${penultimate.published_at}"
+                                    
+                                    def previousVersion = penultimate.tag_name.replace('v', '')
+                                    def previousReleaseDate = penultimate.published_at
+                                    def previousReleaseUrl = penultimate.html_url
+
+                                    echo "Previous Release info"
+                                    echo "   Version: ${previousVersion}"
+                                    echo "   Release Date: ${previousReleaseDate}"
+                                    echo "   URL: ${previousReleaseUrl}"
+
+                                    writeFile file: env.PREVIOUS_VERSION_FILE, text: "${previousVersion}\n${previousReleaseDate}\n${previousReleaseUrl}\n"
+
+                                    echo "Checking if version changed"
+
+                                    env.COMPARE_FILES = 'false'
+                                    if (fileExists(env.RELEASE_FILE) && fileExists(env.PREVIOUS_VERSION_FILE)) {
+                                        echo "¡New version available"
+                                    
+                                        env.COMPARE_FILES = 'true'
+                                    }
+                    
+                                }
+                            } catch (Exception e) {
+                                echo "Exception fetching previous releases: ${e.getMessage()}"
+                            }
+  
+                }
+
+            }
+        }
+    stage('compare files') {
+        when {
+            expression { environment name: 'COMPARE_FILES', value: 'true' }
+        }
+            steps {
+                script {
+                            def versionChanged = false
+                            try {   
+                                def diffResult = sh(
+                                    script: """
+                                        head -n 1 ${env.RELEASE_FILE} > /tmp/release_line.txt
+                                        head -n 1 ${env.PREVIOUS_VERSION_FILE} > /tmp/prev_line.txt
+                                        diff -q /tmp/release_line.txt /tmp/prev_line.txt || true
+                                    """,
+                                    returnStdout: true
+                                ).trim()
+                                if (diffResult) {
+                                    versionChanged = true
+                                }
+                                if (diffResult) {
+                                    versionChanged = true
+                                }
+                            } catch (Exception diffErr) {
+                                echo "Diff error: ${diffErr.getMessage()}"
+                            }
+                                echo "Version changed: ${versionChanged}"
+
+                                env.SEND_ALERT_UPDATE = 'false'
+                                if (versionChanged) {
+                                    echo "¡New version available"
+                                    env.SEND_ALERT_UPDATE = 'true'
+                    
+                                }
+                        }
+                }
+        }
+
+
+        stage('Generate New version mail') {
+                when {
+                    environment name: 'NEW_VERSION_DETECTED', value: 'true'
+                }
+                steps {
+                    script {
+
+                    
+                    def subject = "Nueva versión de Notepad++ detectada"
+                    def body = """
+                        Hay una nueva versión de Notepad++ disponible.
+
+                        Versión: ${env.NEW_VERSION}
+                        URL de descarga: ${env.RELEASE_URL}
+
+                        Este mensaje fue generado automáticamente por Jenkins.
+                    """.trim()
+                    sh """
+                        echo "${body}" | mailx -s "${subject}" serchmata@gmail.com
+                    """
+                    }
+                }
+            }
+        stage('Generate alert update mail') {
+            when {
+                environment name: 'SEND_ALERT_UPDATE', value: 'true'
+            }
+            steps {
+                script {
+
+                
+                def subject = "Actualización de Notepad++"
+                def body = """
+                    Se instaló la nueva versión de Notepad++.
+
+                    Versión: ${env.NEW_VERSION}
+                    URL de descarga: ${env.RELEASE_URL}
+                    Dentro de 15 días se buscará una nueva versión.
+                    Este mensaje fue generado automáticamente por Jenkins.
+                """.trim()
+                sh '''
+                    echo "${body}" | mailx -s "${subject}" serchmata@gmail.com
+                '''
+                }
+            }
+        }
+    }
+    post {
+        success {
+            echo "Pipeline run successfully"
+        }
+        
+        failure {
+            echo "Pipeline run failed"
+        }
+        
+        always {
+           
+            sh "rm -f response.json || true"
+            sh "rm -f ${env.NEW_VERSION_FILE} || true"
+            sh "rm -f ${env.PREVIOUS_VERSION_FILE} || true"
+            sh "rm -rf /tmp/previous_head.txt.txt /tmp/release_head.txt || true"
+            
+            echo "Cleaned up temporary files"
+        }
+    }
+}
